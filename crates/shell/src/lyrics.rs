@@ -62,10 +62,10 @@ fn plain(s: &str) -> String {
 /// `title` without what videos and stores add to it: "(Official Video)", "[HD]", "feat. …",
 /// "- Remastered 2011".
 pub fn clean_title(title: &str) -> String {
-    const NOISE: [&str; 31] = ["official", "video", "audio", "lyric", "visuali", "remaster", "feat", "ft.", "with ", "explicit", "hd", "hq", "4k", "klip", "clip", "prod", "slowed", "sped up", "sped", "speed up", "nightcore", "daycore", "reverb", "8d", "bass boost", "remix", "mix", "edit", "extended", "loop", "version"];
+    const NOISE: [&str; 16] = ["official", "video", "audio", "lyric", "visuali", "remaster", "feat", "ft.", "with ", "explicit", "hd", "hq", "4k", "klip", "clip", "prod"];
     let noisy = |s: &str| {
         let s = s.to_lowercase();
-        NOISE.iter().any(|n| if n.len() == 2 { s.split(|c: char| !c.is_alphanumeric()).any(|w| w == *n) } else { s.contains(n) })
+        NOISE.iter().chain(TEMPO_MARKS.iter()).any(|n| if n.len() == 2 { s.split(|c: char| !c.is_alphanumeric()).any(|w| w == *n) } else { s.contains(n) })
     };
     let mut out = String::new();
     let mut rest = title;
@@ -97,18 +97,62 @@ fn clean_artist(artist: &str) -> String {
     a.strip_suffix("VEVO").unwrap_or(a).trim().to_string()
 }
 
+/// What a title says about how the song was played, not which song it is: a cut at another tempo
+/// or a treatment of the same recording. Only such a song may have a different length than its lyrics'.
+const TEMPO_MARKS: [&str; 15] = ["slowed", "sped up", "sped", "speed up", "nightcore", "daycore", "reverb", "8d", "bass boost", "remix", "mix", "edit", "extended", "loop", "version"];
+
+/// What video titles call a song without naming it: "full song", "entry song", "official video".
+const JUNK: [&str; 11] = ["full song", "full video", "full album", "entry song", "official video", "official audio", "lyric video", "lyrics", "music video", "audio", "video"];
+
+/// Whether `title` says the song is played at another speed or treated: slowed, nightcore, remix…
+fn marked(title: &str) -> bool {
+    let s = title.to_lowercase();
+    TEMPO_MARKS.iter().any(|n| if n.len() == 2 { s.split(|c: char| !c.is_alphanumeric()).any(|w| w == *n) } else { s.contains(n) })
+}
+
+/// `title` without its `#hashtags`.
+fn strip_tags(title: &str) -> String {
+    title.split_whitespace().filter(|w| !w.starts_with('#')).collect::<Vec<_>>().join(" ")
+}
+
+/// The parts a video title puts between `|`, `•`, `–` or ` / `, each without its `#hashtags`.
+fn parts(title: &str) -> Vec<String> {
+    title.split(['|', '•', '–', '—']).flat_map(|p| p.split(" / ")).map(strip_tags).filter(|p| !p.is_empty()).collect()
+}
+
 /// The titles and artists to look `song` up by, the likeliest first. A video's title often holds
 /// both; what's on an album has them right. Without an artist a title alone would find some other
 /// song.
 fn names(song: &Song) -> Vec<(String, String)> {
-    let (title, artist) = (clean_title(&song.title), clean_artist(&song.artist));
+    let (bare, artist) = (strip_tags(&song.title), clean_artist(&song.artist));
+    let pieces = parts(&song.title);
     let mut out = Vec::new();
-    if song.album.is_empty() && let Some((left, right)) = title.split_once(" - ").or_else(|| title.split_once(" – ")) {
-        out.push((right.trim().to_string(), clean_artist(left)));
+    let add = |out: &mut Vec<(String, String)>, part: &str| {
+        let t = clean_title(part);
+        let p = plain(&t);
+        if p.is_empty() || JUNK.iter().chain(TEMPO_MARKS.iter()).any(|j| plain(j) == p) {
+            return;
+        }
+        if song.album.is_empty() && let Some((left, right)) = t.split_once(" - ").or_else(|| t.split_once(" – ")) {
+            out.push((right.trim().to_string(), clean_artist(left)));
+        }
+        out.push((t, artist.clone()));
+    };
+    for part in &pieces {
+        add(&mut out, part);
     }
-    out.push((title, artist));
-    out.retain(|(t, a)| !plain(t).is_empty() && !plain(a).is_empty());
-    out.dedup();
+    if pieces.len() <= 1 {
+        add(&mut out, &bare);
+    }
+    let mut seen = Vec::new();
+    out.retain(|(t, a)| {
+        let k = (plain(t), plain(a));
+        if k.0.is_empty() || k.1.is_empty() || seen.contains(&k) {
+            return false;
+        }
+        seen.push(k);
+        true
+    });
     out
 }
 
@@ -118,27 +162,40 @@ const FASTEST: f64 = 1.6;
 
 /// The factor to stretch the times of lyrics `own` long for a song `length` long: 1 within SAME,
 /// the length ratio when it's the same song slowed or sped up, None for another cut.
-fn tempo(length: f64, own: f64) -> Option<f64> {
+fn tempo(length: f64, own: f64, marked: bool) -> Option<f64> {
     if length <= 0.0 || own <= 0.0 || (length - own).abs() <= SAME {
         return Some(1.0);
+    }
+    if !marked {
+        return None;
     }
     let r = length / own;
     (SLOWEST..=FASTEST).contains(&r).then_some(r)
 }
 
+/// Whether the titles of `found` are the song `title`.
+fn titled(title: &str, found: &str) -> bool {
+    let (t, ft) = (plain(title), plain(&clean_title(found)));
+    t == ft || (t.chars().count().min(ft.chars().count()) >= 4 && (t.contains(&ft) || ft.contains(&t)))
+}
+
+/// Whether the artists of `found` are the song's `artist`. An empty artist is nobody's.
+fn by(artist: &str, found: &str) -> bool {
+    let (a, fa) = (plain(artist), plain(found));
+    !a.is_empty() && !fa.is_empty() && (fa.contains(&a) || a.contains(&fa))
+}
+
 /// The factor to stretch the times of `found`, `length` long, to fit the song `title` by `artist`
-/// that lasts `wanted`: 1 for the same cut, the ratio for a slowed or sped-up one, None for
-/// another song.
-fn alike((title, artist, wanted): (&str, &str, f64), found: (&str, &str), length: f64) -> Option<f64> {
-    let (t, ft) = (plain(title), plain(&clean_title(found.0)));
-    let (a, fa) = (plain(artist), plain(found.1));
-    let titles = t == ft || (t.chars().count().min(ft.chars().count()) >= 4 && (t.contains(&ft) || ft.contains(&t)));
-    (titles && !fa.is_empty() && (fa.contains(&a) || a.contains(&fa))).then(|| tempo(wanted, length)).flatten()
+/// that lasts `wanted`: 1 for the same cut, the ratio for a slowed or sped-up one (only when the
+/// playing title says so), None for another song. `loose` lets a channel name or a stylised artist
+/// pass when the title and the length are right.
+fn alike((title, artist, wanted): (&str, &str, f64), found: (&str, &str), length: f64, marked: bool, loose: bool) -> Option<f64> {
+    (titled(title, found.0) && (loose || by(artist, found.1))).then(|| tempo(wanted, length, marked)).flatten()
 }
 
 /// Whether `found`, `length` long, is the same cut of the song `title` by `artist` that lasts `wanted`.
 fn same(song: (&str, &str, f64), found: (&str, &str), length: f64) -> bool {
-    alike(song, found, length) == Some(1.0)
+    alike(song, found, length, false, false) == Some(1.0)
 }
 
 /// Stretches every time in `words` by `r`: the song plays `r` times as fast as the lyrics' own.
@@ -214,13 +271,13 @@ fn sonora_query(title: &str, artist: &str) -> String {
     format!("select json_object('from',substr(l.key,1,16),'hit',json(h.value)) from lyrics l, json_each(l.value,'$.hits') h where json_type(h.value,'$.lyrics.Synced') is not null{only} limit 60;")
 }
 
-/// The best of Sonora's answers `out` for the song.
-fn sonora_pick(out: &str, title: &str, artist: &str, length: f64) -> Option<Found> {
+/// The best of Sonora's answers `out` for the song, strict or loose about the artist.
+fn sonora_best(out: &str, title: &str, artist: &str, length: f64, marked: bool, loose: bool) -> Option<Found> {
     let hits = out.lines().filter_map(|l| {
         let v = serde_json::from_str::<Value>(l).ok()?;
         let hit = v.get("hit")?;
         let long = secs(hit.get("duration")).unwrap_or(0.0);
-        let ratio = alike((title, artist, length), (text(hit, "title"), text(hit, "artist")), long)?;
+        let ratio = alike((title, artist, length), (text(hit, "title"), text(hit, "artist")), long, marked, loose)?;
         // The times lrclib.net has for words are mostly a machine's, half a second off here and there.
         let sound = text(hit, "source") != "LrcLib";
         let lines = hit.pointer("/lyrics/Synced/lines")?.as_array()?;
@@ -250,18 +307,26 @@ fn sonora_pick(out: &str, title: &str, artist: &str, length: f64) -> Option<Foun
     hits.min_by_key(|h| h.0).map(|h| h.1)
 }
 
+/// The best of Sonora's answers `out` for the song, trying the artist first and then the title alone.
+fn sonora_pick(out: &str, title: &str, artist: &str, length: f64, marked: bool) -> Option<Found> {
+    sonora_best(out, title, artist, length, marked, false).or_else(|| sonora_best(out, title, artist, length, marked, true))
+}
+
 async fn from_sonora(song: &Song) -> Option<Found> {
     let dbs = gio::spawn_blocking(sonora_dbs).await.ok()?;
+    let marked = marked(&song.title);
     for (title, artist) in names(song) {
-        for db in &dbs {
-            let query = sonora_query(&title, &artist);
-            let argv = ["sqlite3".as_ref(), "-batch".as_ref(), "-init".as_ref(), "/dev/null".as_ref(), "-readonly".as_ref(), "-cmd".as_ref(), ".timeout 500".as_ref(), db.as_os_str(), query.as_ref()];
-            // Without the sqlite3 tool, the words come from elsewhere.
-            let p = gio::Subprocess::newv(&argv, gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE).ok()?;
-            let Ok((Some(out), _)) = p.communicate_utf8_future(None).await else { continue };
-            let (title, artist, length) = (title.clone(), artist.clone(), song.length);
-            if let Ok(Some(found)) = gio::spawn_blocking(move || sonora_pick(&out, &title, &artist, length)).await {
-                return Some(found);
+        for query_artist in [artist.as_str(), ""] {
+            for db in &dbs {
+                let query = sonora_query(&title, query_artist);
+                let argv = ["sqlite3".as_ref(), "-batch".as_ref(), "-init".as_ref(), "/dev/null".as_ref(), "-readonly".as_ref(), "-cmd".as_ref(), ".timeout 500".as_ref(), db.as_os_str(), query.as_ref()];
+                // Without the sqlite3 tool, the words come from elsewhere.
+                let p = gio::Subprocess::newv(&argv, gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE).ok()?;
+                let Ok((Some(out), _)) = p.communicate_utf8_future(None).await else { continue };
+                let (title, artist, length) = (title.clone(), query_artist.to_string(), song.length);
+                if let Ok(Some(found)) = gio::spawn_blocking(move || sonora_pick(&out, &title, &artist, length, marked)).await {
+                    return Some(found);
+                }
             }
         }
     }
@@ -345,11 +410,11 @@ fn has_words(text: &str) -> bool {
 /// lrc.red's answer as kept for a song `length` long: the lyrics, empty when it had none, and
 /// whether it's to be asked again. Only a time for each word is as good as it gets. Another cut
 /// goes by the same name, and what's kept isn't for that.
-fn kept(path: &Path, length: f64) -> Option<(String, bool, f64)> {
+fn kept(path: &Path, length: f64, marked: bool) -> Option<(String, bool, f64)> {
     let all = std::fs::read_to_string(path).ok()?;
     let (long, text) = all.strip_prefix("[re:lrc.red]\n[length:")?.split_once("]\n")?;
     let long: f64 = long.parse().ok()?;
-    if length > 0.0 && (long <= 0.0 || tempo(length, long).is_none()) {
+    if length > 0.0 && (long <= 0.0 || tempo(length, long, marked).is_none()) {
         return None;
     }
     let old = || std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_none_or(|d| d.as_secs() > NONE_FOR);
@@ -372,16 +437,23 @@ fn keep(dir: &Path, path: &Path, text: &str) {
 
 /// Where lrc.red has the song's lyrics, from its answer `found`, "" when it has none in time with
 /// it. Nothing when that's no answer.
-fn red_pick(found: &Value, title: &str, artist: &str, length: f64) -> Option<(String, f64)> {
-    let hits = found.get("results")?.as_array()?.iter().filter_map(|v| {
-        let (name, long, kind, url) = (text(v, "track_name"), v.get("duration").and_then(Value::as_f64).unwrap_or(0.0), text(v, "timing_type"), text(v, "lyricsUrl"));
-        // It goes into a request as it is.
-        let sound = url.strip_prefix("https://lrc.red/").is_some_and(|p| p.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c)));
-        let (song, found) = ((title, artist, length), (name, text(v, "artist_name")));
-        let it = sound && matches!(kind, "word" | "line") && alike(song, found, long).is_some();
-        it.then(|| (rank(song, found, long, kind == "word"), url, long))
-    });
-    Some(hits.min_by_key(|h| h.0).map(|h| (h.1.to_string(), h.2)).unwrap_or_default())
+fn red_pick(found: &Value, title: &str, artist: &str, length: f64, marked: bool) -> Option<(String, f64)> {
+    let results = found.get("results")?.as_array()?;
+    let pick = |loose: bool| {
+        results
+            .iter()
+            .filter_map(|v| {
+                let (name, long, kind, url) = (text(v, "track_name"), v.get("duration").and_then(Value::as_f64).unwrap_or(0.0), text(v, "timing_type"), text(v, "lyricsUrl"));
+                // It goes into a request as it is.
+                let sound = url.strip_prefix("https://lrc.red/").is_some_and(|p| p.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c)));
+                let (song, hit) = ((title, artist, length), (name, text(v, "artist_name")));
+                let it = sound && matches!(kind, "word" | "line") && alike(song, hit, long, marked, loose).is_some();
+                it.then(|| (rank(song, hit, long, kind == "word"), url, long))
+            })
+            .min_by_key(|h| h.0)
+            .map(|h| (h.1.to_string(), h.2))
+    };
+    Some(pick(false).or_else(|| pick(true)).unwrap_or_default())
 }
 
 /// lrc.red asks programs to say which they are, and where to find them.
@@ -396,10 +468,10 @@ async fn fetch(url: &str) -> Option<String> {
 
 /// lrc.red's lyrics as LRC and their own length, "" when it has none for the song. Nothing when it
 /// didn't answer.
-async fn ask_red(title: &str, artist: &str, length: f64) -> Option<(String, f64)> {
+async fn ask_red(title: &str, artist: &str, length: f64, marked: bool) -> Option<(String, f64)> {
     use crate::weather::encode;
     let out = fetch(&format!("https://lrc.red/api/v1?track={}&artist={}", encode(title), encode(artist))).await?;
-    let (url, long) = red_pick(&serde_json::from_str(&out).ok()?, title, artist, length)?;
+    let (url, long) = red_pick(&serde_json::from_str(&out).ok()?, title, artist, length, marked)?;
     if url.is_empty() {
         return Some((String::new(), 0.0));
     }
@@ -408,7 +480,7 @@ async fn ask_red(title: &str, artist: &str, length: f64) -> Option<(String, f64)
         let words = ttml::to_lrc(&page)
             .filter(|words| {
                 let Some(mut f) = lrc(words, long) else { return false };
-                stretch(&mut f.words, tempo(length, long).unwrap_or(1.0));
+                stretch(&mut f.words, tempo(length, long, marked).unwrap_or(1.0));
                 !overruns(&f, length)
             })
             .unwrap_or_default();
@@ -419,11 +491,12 @@ async fn ask_red(title: &str, artist: &str, length: f64) -> Option<(String, f64)
 }
 
 async fn from_red(song: &Song) -> Option<Found> {
+    let marked = marked(&song.title);
     for (title, artist) in names(song) {
         let dir = kept_dir();
         let path = kept_path(&dir, &title, &artist)?;
         let (at, length) = (path.clone(), song.length);
-        let had = gio::spawn_blocking(move || kept(&at, length)).await.ok().flatten();
+        let had = gio::spawn_blocking(move || kept(&at, length, marked)).await.ok().flatten();
         let asks = song.online && had.as_ref().is_none_or(|h| h.1);
         let (mut words, mut own) = had.map(|h| (h.0, h.2)).unwrap_or_default();
         // Browsers often tell the length a moment later, which starts this over.
@@ -434,7 +507,7 @@ async fn from_red(song: &Song) -> Option<Found> {
             allowed().await;
         }
         // No answer isn't one that there are none: it isn't kept.
-        if asks && let Some((new, new_own)) = ask_red(&title, &artist, song.length).await {
+        if asks && let Some((new, new_own)) = ask_red(&title, &artist, song.length, marked).await {
             if !new.is_empty() {
                 words = new;
                 own = new_own;
@@ -444,7 +517,7 @@ async fn from_red(song: &Song) -> Option<Found> {
             let text = asked(if own > 0.0 { own } else { song.length }) + &words;
             drop(gio::spawn_blocking(move || keep(&dir, &path, &text)));
         }
-        let ratio = tempo(song.length, own).unwrap_or(1.0);
+        let ratio = tempo(song.length, own, marked).unwrap_or(1.0);
         if let Some(mut found) = lrc(&words, own) {
             stretch(&mut found.words, ratio);
             if !overruns(&found, song.length) {
@@ -520,6 +593,14 @@ impl Clock {
             return;
         }
         if !self.playing {
+            let before = self.last.replace(pos);
+            // Moving on a little at a time is the song playing again, not a seek.
+            if before.is_some_and(|p| pos > p && pos - p < 5.0) {
+                self.playing = true;
+                self.set(pos, now);
+                self.last = None;
+                return;
+            }
             if (pos - self.base).abs() > 1.0 {
                 self.set(pos, now);
             }
@@ -665,7 +746,13 @@ pub fn moved(pos: f64, now: i64) {
 
 fn show(song: &Song, found: Option<Found>) {
     let shown = STATE.with_borrow_mut(|s| {
-        let Some(found) = found.filter(|_| s.song.as_ref() == Some(song)) else { return false };
+        if s.song.as_ref() != Some(song) {
+            return false;
+        }
+        let Some(found) = found else {
+            // The search for this song found nothing: what was shown is not for it.
+            return s.found.take().is_some();
+        };
         // The same words found again don't start the song over.
         if s.found.as_ref().is_some_and(|f| *f.words == found.words) {
             return false;
@@ -733,7 +820,7 @@ fn either(sonora: Option<Found>, red: Option<Found>) -> Option<Found> {
 /// when there are none.
 fn ask() {
     STATE.with_borrow_mut(|s| {
-        let on = s.wanted && s.found.is_some() && s.clock.playing;
+        let on = s.wanted && s.found.is_some();
         if on && s.asking.is_none() {
             let busy = Rc::new(std::cell::Cell::new(false));
             s.asking = Some(glib::timeout_add_local(Duration::from_millis(ASK_MS), move || {
@@ -742,13 +829,20 @@ fn ask() {
                 let busy = busy.clone();
                 glib::spawn_future_local(async move {
                     let song = STATE.with_borrow(|s| s.song.clone());
-                    let pos = players.position().await;
+                    let pos = match futures_util::future::select(Box::pin(players.position()), Box::pin(glib::timeout_future(Duration::from_secs(2)))).await {
+                        futures_util::future::Either::Left((pos, _)) => pos,
+                        futures_util::future::Either::Right(_) => None,
+                    };
                     busy.set(false);
+                    let was = STATE.with_borrow(|s| s.clock.playing);
                     STATE.with_borrow_mut(|s| {
                         if let Some(pos) = pos.filter(|_| s.song == song) {
                             s.clock.read(pos, glib::monotonic_time());
                         }
                     });
+                    if STATE.with_borrow(|s| s.clock.playing) != was {
+                        crate::lyricwidget::changed();
+                    }
                 });
                 glib::ControlFlow::Continue
             }));
@@ -803,13 +897,82 @@ mod tests {
 
     #[test]
     fn a_slowed_or_sped_song_is_the_same_song_at_another_tempo() {
-        assert_eq!(tempo(250.0, 200.0), Some(1.25));
-        assert_eq!(tempo(160.0, 200.0), Some(0.8));
-        assert_eq!(tempo(480.0, 200.0), None);
-        assert_eq!(tempo(80.0, 200.0), None);
-        assert_eq!(alike(("Song", "Band", 250.0), ("Song", "Band"), 200.0), Some(1.25));
+        assert_eq!(tempo(250.0, 200.0, true), Some(1.25));
+        assert_eq!(tempo(160.0, 200.0, true), Some(0.8));
+        assert_eq!(tempo(480.0, 200.0, true), None);
+        assert_eq!(tempo(80.0, 200.0, true), None);
+        assert_eq!(alike(("Song", "Band", 250.0), ("Song", "Band"), 200.0, true, false), Some(1.25));
         assert!(!same(("Song", "Band", 250.0), ("Song", "Band"), 200.0), "same stays strict");
-        assert_eq!(tempo(200.0, 0.0), Some(1.0));
+        assert_eq!(tempo(200.0, 0.0, true), Some(1.0));
+    }
+
+    #[test]
+    fn a_tempo_marker_lets_the_length_differ() {
+        assert!(marked("Song (Slowed + Reverb)"));
+        assert!(marked("Song (Nightcore)"));
+        assert!(marked("Song - Remix"));
+        assert!(marked("Song (8D Audio)"));
+        assert!(marked("Song (Sped Up)"));
+        assert!(marked("Song (Bass Boosted)"));
+        assert!(!marked("Song (Acoustic)"));
+        assert!(!marked("JAIN - Makeba (Madmoizelle live video)"));
+        assert!(!marked("Song (Official Video)"));
+        assert_eq!(tempo(250.0, 200.0, true), Some(1.25));
+        assert_eq!(tempo(250.0, 200.0, false), None);
+        assert_eq!(tempo(160.0, 200.0, true), Some(0.8));
+        assert_eq!(tempo(480.0, 200.0, true), None);
+        assert_eq!(tempo(200.0, 203.0, false), Some(1.0));
+    }
+
+    #[test]
+    fn titles_that_say_where_the_song_is_from_are_split_into_parts() {
+        let found = names(&song("Hawa Hawa | Dhurandhar Remix | #Sanjay_dutt_entry_song | #Hawa_Hawa_full_song", "𝓐𝓷𝓪𝓷𝓭"));
+        assert_eq!(found[0], ("Hawa Hawa".into(), "𝓐𝓷𝓪𝓷𝓭".into()));
+        assert!(found.iter().all(|(t, _)| !t.contains('#')), "{found:?}");
+    }
+
+    #[test]
+    fn a_song_a_channel_names_is_found_by_its_title_and_length() {
+        let at = |n: &str| format!("https://lrc.red/s/{n}.ttml");
+        let hit = |long: f64| serde_json::json!({ "results": [{ "track_name": "Hawa Hawa", "artist_name": "Hassan Jahangir", "duration": long, "timing_type": "word", "lyricsUrl": at("hawa") }] });
+        assert_eq!(red_pick(&hit(377.0), "Hawa Hawa", "𝓐𝓷𝓪𝓷𝓭", 362.0, true), Some((at("hawa"), 377.0)));
+        assert_eq!(red_pick(&hit(377.0), "Hawa Hawa", "𝓐𝓷𝓪𝓷𝓭", 362.0, false), Some(("".into(), 0.0)));
+        assert_eq!(red_pick(&hit(360.0), "Hawa Hawa", "𝓐𝓷𝓪𝓷𝓭", 362.0, false), Some((at("hawa"), 360.0)));
+    }
+
+    #[test]
+    fn a_live_take_is_not_the_studio_timing() {
+        let url = "https://lrc.red/s/makeba.ttml";
+        let found = serde_json::json!({ "results": [{ "track_name": "Makeba (Mixed)", "artist_name": "JAIN", "duration": 210.0, "timing_type": "word", "lyricsUrl": url }] });
+        assert_eq!(red_pick(&found, "Makeba", "JAIN", 215.4, false), Some(("".into(), 0.0)));
+        assert_eq!(red_pick(&found, "Makeba", "JAIN", 215.4, true), Some((url.into(), 210.0)));
+    }
+
+    #[test]
+    fn a_song_with_no_words_found_shows_none() {
+        let s = song("Song", "Band");
+        STATE.with_borrow_mut(|s| s.song = Some(song("Song", "Band")));
+        show(&s, Some(lrc("[00:01]word", 200.0).unwrap()));
+        assert!(STATE.with_borrow(|s| s.found.is_some()));
+        show(&s, None);
+        assert!(STATE.with_borrow(|s| s.found.is_none()), "no words for this song: the old ones don't stay");
+        show(&song("Other", "Band"), Some(lrc("[00:01]word", 200.0).unwrap()));
+        assert!(STATE.with_borrow(|s| s.found.is_none()), "a late answer for another song is ignored");
+    }
+
+    #[test]
+    fn the_clock_wakes_when_the_player_plays_again() {
+        let mut c = Clock { playing: false, base: 30.0, known: true, ..Clock::default() };
+        c.read(30.0, 0);
+        c.read(30.0, 200_000);
+        assert!(!c.playing);
+        c.read(30.2, 400_000);
+        c.read(30.4, 600_000);
+        assert!(c.playing);
+        assert!((c.now(600_000) - 30.4).abs() < 1e-9, "{}", c.now(600_000));
+        let mut c2 = Clock { playing: false, base: 30.0, known: true, ..Clock::default() };
+        c2.read(90.0, 0);
+        assert!(!c2.playing && c2.base == 90.0);
     }
 
     #[test]
@@ -831,14 +994,14 @@ mod tests {
     #[test]
     fn sonora_and_lrc_red_find_the_song_slowed_and_sped() {
         let hit = |secs: u64| format!(r#"{{"from":"youtube:x","hit":{{"source":"Apple Music","title":"Song","artist":"Band","duration":{{"secs":{secs},"nanos":0}},"lyrics":{{"Synced":{{"lines":[{{"start":{{"secs":2,"nanos":0}},"end":{{"secs":4,"nanos":0}},"text":"one line","words":null}}]}}}}}}}}"#);
-        let slowed = sonora_pick(&hit(200), "Song", "Band", 250.0).unwrap();
+        let slowed = sonora_pick(&hit(200), "Song", "Band", 250.0, true).unwrap();
         assert_eq!(slowed.words.lines[0].start, 2.0 * 1.25);
-        let sped = sonora_pick(&hit(200), "Song", "Band", 160.0).unwrap();
+        let sped = sonora_pick(&hit(200), "Song", "Band", 160.0, true).unwrap();
         assert_eq!(sped.words.lines[0].start, 2.0 * 0.8);
-        assert!(sonora_pick(&hit(200), "Song", "Band", 90.0).is_none(), "another cut");
+        assert!(sonora_pick(&hit(200), "Song", "Band", 90.0, true).is_none(), "another cut");
         let at = |n: &str| format!("https://lrc.red/s/{n}.ttml");
         let red = serde_json::json!({ "results": [{ "track_name": "Song", "artist_name": "Band", "duration": 200.0, "timing_type": "word", "lyricsUrl": at("word") }] });
-        assert_eq!(red_pick(&red, "Song", "Band", 250.0), Some((at("word"), 200.0)));
+        assert_eq!(red_pick(&red, "Song", "Band", 250.0, true), Some((at("word"), 200.0)));
     }
 
     #[test]
@@ -856,19 +1019,19 @@ mod tests {
         };
         let timed = r#"[{"start":{"secs":1,"nanos":500000000},"end":{"secs":1,"nanos":500000000},"text":"by "},{"start":{"secs":2,"nanos":0},"end":{"secs":2,"nanos":0},"text":"word"}]"#;
         let out = [hit("Apple Music", "Song", 200, "null"), hit("Musixmatch", "Song", 200, timed), hit("Apple Music", "Song", 90, timed), "not json".into()].join("\n");
-        let ly = sonora_pick(&out, "Song", "Band", 200.0).unwrap();
+        let ly = sonora_pick(&out, "Song", "Band", 200.0, false).unwrap();
         assert_eq!(texts(&ly), ["by", "word"]);
         assert_eq!(ly.words.lines[0].words[0].end, 2.0, "a word that ends as it starts lasts to the next");
         assert_eq!(ly.words.lines[0].words[1].end, 3.0);
-        let lib = sonora_pick(&hit("LrcLib", "Song", 200, timed), "Song", "Band", 200.0).unwrap();
+        let lib = sonora_pick(&hit("LrcLib", "Song", 200, timed), "Song", "Band", 200.0, false).unwrap();
         assert!(!lib.worded && lib.words.lines[0].whole, "times that are mostly a machine's");
-        assert!(sonora_pick(&out, "Other tune", "Band", 200.0).is_none());
+        assert!(sonora_pick(&out, "Other tune", "Band", 200.0, false).is_none());
     }
 
     #[test]
     fn lrc_red_is_asked_for_the_right_song_and_no_other_site() {
         let hit = |name: &str, long: f64, kind: &str, url: &str| serde_json::json!({ "track_name": name, "artist_name": "Band", "duration": long, "timing_type": kind, "lyricsUrl": url });
-        let pick = |hits: Vec<Value>| red_pick(&serde_json::json!({ "results": hits }), "Song", "Band", 200.0).unwrap().0;
+        let pick = |hits: Vec<Value>| red_pick(&serde_json::json!({ "results": hits }), "Song", "Band", 200.0, false).unwrap().0;
         let at = |n: &str| format!("https://lrc.red/s/{n}.ttml");
         let line = || hit("Song", 200.0, "line", &at("line"));
         assert_eq!(pick(vec![line(), hit("Song (Live)", 200.0, "word", &at("live")), hit("Song (feat. X)", 201.0, "word", &at("word"))]), at("word"));
@@ -881,7 +1044,7 @@ mod tests {
         for url in ["http://lrc.red/s/A", "https://lrc.red.example/s/A", "https://lrc.red/s/{a,b}", "file:///etc/passwd", ""] {
             assert_eq!(pick(vec![hit("Song", 200.0, "word", url)]), "", "{url}");
         }
-        assert_eq!(red_pick(&Value::Null, "Song", "Band", 200.0), None, "not an answer");
+        assert_eq!(red_pick(&Value::Null, "Song", "Band", 200.0, false), None, "not an answer");
     }
 
     #[test]
@@ -917,7 +1080,7 @@ mod tests {
 
     #[test]
     fn answers_are_kept() {
-        let kept = |path: &Path| super::kept(path, 200.0);
+        let kept = |path: &Path| super::kept(path, 200.0, false);
         let dir = std::env::temp_dir().join(format!("digit-lyrics-{}", std::process::id()));
         // A name longer than a file's may be, in letters of more than a byte.
         let path = kept_path(&dir, &"ş".repeat(400), "Band").unwrap();
@@ -932,8 +1095,10 @@ mod tests {
         keep(&dir, &path, &(asked(200.0) + "[00:01]<00:01>yes"));
         age(&path);
         assert_eq!(kept(&path), Some(("[00:01]<00:01>yes".into(), false, 200.0)));
-        assert!(super::kept(&path, 204.0).is_some() && super::kept(&path, 0.0).is_some());
-        assert_eq!(super::kept(&path, 480.0), None, "the same song, live");
+        assert!(super::kept(&path, 204.0, false).is_some() && super::kept(&path, 0.0, false).is_some());
+        assert_eq!(super::kept(&path, 250.0, true), Some(("[00:01]<00:01>yes".into(), false, 200.0)), "slowed, 1.25");
+        assert_eq!(super::kept(&path, 250.0, false), None, "no marker, another cut");
+        assert_eq!(super::kept(&path, 480.0, false), None, "the same song, live");
         keep(&dir, &path, &asked(0.0));
         assert_eq!(kept(&path), None, "its length wasn't known");
         keep(&dir, &path, "[00:01]<00:01>yes");
