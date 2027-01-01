@@ -466,12 +466,28 @@ async fn fetch(url: &str) -> Option<String> {
     p.communicate_utf8_future(None).await.ok()?.0.map(|s| s.to_string()).filter(|s| !s.is_empty())
 }
 
+/// What lrc.red picks for the song: asked with the artist first and, when that finds nothing (a
+/// channel name, a stylised artist), again with the title alone.
+async fn red_ask<F, Fut>(get: F, title: &str, artist: &str, length: f64, marked: bool) -> Option<(String, f64)>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    use crate::weather::encode;
+    let ask = |artist: &str| format!("https://lrc.red/api/v1?track={}&artist={}", encode(title), encode(artist));
+    let mut picked = red_pick(&serde_json::from_str(&get(ask(artist)).await?).ok()?, title, artist, length, marked)?;
+    if picked.0.is_empty() && !artist.is_empty() {
+        allowed().await;
+        picked = red_pick(&serde_json::from_str(&get(ask("")).await?).ok()?, title, "", length, marked)?;
+    }
+    Some(picked)
+}
+
 /// lrc.red's lyrics as LRC and their own length, "" when it has none for the song. Nothing when it
 /// didn't answer.
 async fn ask_red(title: &str, artist: &str, length: f64, marked: bool) -> Option<(String, f64)> {
-    use crate::weather::encode;
-    let out = fetch(&format!("https://lrc.red/api/v1?track={}&artist={}", encode(title), encode(artist))).await?;
-    let (url, long) = red_pick(&serde_json::from_str(&out).ok()?, title, artist, length, marked)?;
+    let get = |url: String| async move { fetch(&url).await };
+    let (url, long) = red_ask(get, title, artist, length, marked).await?;
     if url.is_empty() {
         return Some((String::new(), 0.0));
     }
@@ -943,9 +959,49 @@ mod tests {
     #[test]
     fn a_live_take_is_not_the_studio_timing() {
         let url = "https://lrc.red/s/makeba.ttml";
+        let at = |n: &str| format!("https://lrc.red/s/{n}.ttml");
         let found = serde_json::json!({ "results": [{ "track_name": "Makeba (Mixed)", "artist_name": "JAIN", "duration": 210.0, "timing_type": "word", "lyricsUrl": url }] });
         assert_eq!(red_pick(&found, "Makeba", "JAIN", 215.4, false), Some(("".into(), 0.0)));
         assert_eq!(red_pick(&found, "Makeba", "JAIN", 215.4, true), Some((url.into(), 210.0)));
+        // The unfiltered Makeba list: nothing timed fits 215.4 s without a marker.
+        let makeba = serde_json::json!({ "results": [
+            { "track_name": "Makeba", "artist_name": "JAIN", "duration": 212.0, "timing_type": "none", "lyricsUrl": at("a") },
+            { "track_name": "Makeba", "artist_name": "JAIN", "duration": 211.0, "timing_type": "none", "lyricsUrl": at("b") },
+            { "track_name": "Makeba (Mixed)", "artist_name": "JAIN", "duration": 210.0, "timing_type": "word", "lyricsUrl": at("mixed") },
+        ] });
+        assert_eq!(red_pick(&makeba, "Makeba", "JAIN", 215.4, false), Some((String::new(), 0.0)));
+    }
+
+    #[test]
+    fn a_channel_name_artist_asks_lrc_red_by_title_alone() {
+        let at = |n: &str| format!("https://lrc.red/s/{n}.ttml");
+        let hawa = serde_json::json!({ "results": [
+            { "track_name": "Hawa Hawa", "artist_name": "Hassan Jahangir", "duration": 377.0, "timing_type": "word", "lyricsUrl": at("hawa") },
+            { "track_name": "Hawa Hawa", "artist_name": "मीका सिंह, Prakriti Kakar", "duration": 272.0, "timing_type": "line", "lyricsUrl": at("hindi") },
+        ], "total": 2 });
+        let none = serde_json::json!({ "results": [], "source": "MISS-LRC-RED", "total": 0 });
+        let calls = std::cell::RefCell::new(Vec::new());
+        let get = |url: String| {
+            let body = if url.ends_with("artist=") { Some(hawa.to_string()) } else { Some(none.to_string()) };
+            calls.borrow_mut().push(url);
+            async move { body }
+        };
+        let picked = glib::MainContext::default().block_on(red_ask(get, "Hawa Hawa", "𝓐𝓷𝓪𝓷𝓭", 362.021, true));
+        assert_eq!(picked, Some((at("hawa"), 377.0)));
+        assert_eq!(calls.borrow().len(), 2, "asked with the artist, then by title alone");
+
+        // The artist already hits: one question only.
+        let hit = serde_json::json!({ "results": [{ "track_name": "Hawa Hawa", "artist_name": "Hassan Jahangir", "duration": 362.0, "timing_type": "word", "lyricsUrl": at("one") }], "total": 1 });
+        let get = |_url: String| { let body = Some(hit.to_string()); async move { body } };
+        assert_eq!(glib::MainContext::default().block_on(red_ask(get, "Hawa Hawa", "Hassan", 362.0, true)), Some((at("one"), 362.0)));
+
+        // Already title-only: red_pick matches via the loose pass, no retry.
+        let get = |url: String| { let body = Some(hawa.to_string()); assert!(url.ends_with("artist=")); async move { body } };
+        assert_eq!(glib::MainContext::default().block_on(red_ask(get, "Hawa Hawa", "", 362.021, true)), Some((at("hawa"), 377.0)));
+
+        // A fetch that fails is no answer: not retried.
+        let get = |_url: String| async move { None };
+        assert_eq!(glib::MainContext::default().block_on(red_ask(get, "Hawa Hawa", "𝓐𝓷𝓪𝓷𝓭", 362.021, true)), None);
     }
 
     #[test]
